@@ -2,6 +2,10 @@
 
 The module accepts exactly one ``PRIVATE KEY`` block, decodes the DER
 PrivateKeyInfo structure and validates the algorithm specific private key.
+
+Every structural, length or tag violation raises :class:`ValueError`. The
+input is never mutated and parsing is deterministic: identical input always
+produces identical output.
 """
 
 from __future__ import annotations
@@ -51,17 +55,28 @@ class _Reader:
         if first < 0x80:
             return first
         count = first & 0x7F
+        # 0x80 is the indefinite form, which DER forbids; cap the length
+        # octet count so the structure cannot claim unbounded sizes.
         if count == 0 or count > 4:
             raise ValueError("invalid DER length")
         raw = self.take(count)
+        # Minimal long form: no redundant leading zero octets, and the value
+        # must not be representable in the short form (< 0x80).
+        if raw[0] == 0:
+            raise ValueError("non-minimal DER length")
         value = int.from_bytes(raw, "big")
+        if value < 0x80:
+            raise ValueError("non-minimal DER length")
         return value
 
     def tlv(self):
         tag = self.byte()
         if tag & 0x1F == 0x1F:
             raise ValueError("unsupported DER tag")
-        return tag, self.take(self.length())
+        size = self.length()
+        if size > self.remaining():
+            raise ValueError("truncated DER")
+        return tag, self.take(size)
 
 
 def _sequence(reader):
@@ -93,17 +108,21 @@ def _oid_from_body(body):
     else:
         arcs = [2, first - 80]
     value = 0
-    open_arc = False
+    started = False
     for octet in body[1:]:
-        if not open_arc:
-            open_arc = True
+        if not started:
+            # First octet of a multi-octet arc must carry payload, otherwise
+            # the arc has a redundant leading 0x80 octet.
+            if octet & 0x80 and (octet & 0x7F) == 0:
+                raise ValueError("non-minimal OID encoding")
+            started = True
         value = (value << 7) | (octet & 0x7F)
         if octet & 0x80:
             continue
         arcs.append(value)
         value = 0
-        open_arc = False
-    if open_arc:
+        started = False
+    if started:
         raise ValueError("truncated OID")
     return ".".join(str(arc) for arc in arcs)
 
@@ -116,24 +135,46 @@ def _oid(reader):
 
 
 def parse_pem(text):
-    """Decode one PRIVATE KEY block and return the enclosed DER bytes."""
+    """Decode exactly one PRIVATE KEY block and return the enclosed DER bytes."""
     if not isinstance(text, str):
         raise ValueError("invalid PEM")
-    lines = text.splitlines()
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    if len(lines) < 3:
-        raise ValueError("invalid PEM")
-    if "PRIVATE KEY" not in lines[0]:
+    lines = text.split("\n")
+
+    # Only empty lines are allowed before the block.
+    index = 0
+    while index < len(lines) and lines[index] == "":
+        index += 1
+    if index >= len(lines) or lines[index] != _PEM_BEGIN:
         raise ValueError("invalid PEM label")
-    if "PRIVATE KEY" not in lines[-1]:
-        raise ValueError("invalid PEM label")
-    body_lines = lines[1:-1]
-    for line in body_lines:
+    index += 1
+
+    body_lines = []
+    saw_end = False
+    while index < len(lines):
+        line = lines[index]
+        if line == _PEM_END:
+            saw_end = True
+            index += 1
+            break
+        # Body lines must be non-empty, at most 64 characters and contain
+        # only base64 alphabet characters (padding checked below).
         if not line or len(line) > 64:
             raise ValueError("invalid PEM body")
+        for char in line:
+            if char not in _B64_CHARS:
+                raise ValueError("invalid PEM body")
+        body_lines.append(line)
+        index += 1
+    if not saw_end:
+        raise ValueError("invalid PEM label")
+
+    # Only empty lines are allowed after the block (a second block or any
+    # other text is therefore rejected).
+    while index < len(lines):
+        if lines[index] != "":
+            raise ValueError("invalid PEM")
+        index += 1
+
     body = "".join(body_lines)
     if len(body) % 4:
         raise ValueError("invalid PEM body")
@@ -143,12 +184,13 @@ def parse_pem(text):
     if "=" in body[: len(body) - padding]:
         raise ValueError("invalid PEM body")
     try:
-        return base64.b64decode(body)
+        return base64.b64decode(body, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("invalid PEM body") from exc
 
 
 def _parameters(algorithm, oid):
+    """Validate the AlgorithmIdentifier parameters and return the curve OID."""
     if not algorithm.remaining():
         if oid == _EC_OID:
             raise ValueError("missing EC parameters")
@@ -156,6 +198,8 @@ def _parameters(algorithm, oid):
     tag, body = algorithm.tlv()
     if oid == _RSA_OID:
         if tag != 0x05 or body:
+            raise ValueError("invalid RSA parameters")
+        if algorithm.remaining():
             raise ValueError("invalid RSA parameters")
         return None
     if tag != 0x06:
@@ -173,7 +217,11 @@ def _attributes(body):
     seen = set()
     out = []
     while reader.remaining():
-        attribute = _sequence(reader)
+        # Each attribute is itself a SEQUENCE directly inside the [0] wrapper.
+        tag, attr_body = reader.tlv()
+        if tag != 0x30:
+            raise ValueError("invalid attribute")
+        attribute = _Reader(attr_body)
         oid = _oid(attribute)
         if oid in seen:
             raise ValueError("duplicate attribute")
@@ -197,6 +245,8 @@ def _check_ec(key, curve_oid, width):
     tag, scalar = root.tlv()
     if tag != 0x04:
         raise ValueError("invalid EC private key")
+    if len(scalar) != width:
+        raise ValueError("invalid EC scalar length")
     if root.remaining():
         tag, body = root.tlv()
         if tag == 0xA0:
@@ -208,7 +258,7 @@ def _check_ec(key, curve_oid, width):
         elif tag != 0xA1:
             raise ValueError("invalid EC key")
     if root.remaining():
-        tag, body = root.tlv()
+        tag, _body = root.tlv()
         if tag != 0xA1:
             raise ValueError("invalid EC key")
     if root.remaining():
@@ -226,7 +276,7 @@ def _check_rsa(key):
     version, modulus, exponent = values[0], values[1], values[2]
     if version != 0:
         raise ValueError("invalid RSA key version")
-    if modulus.bit_length() < 1024:
+    if modulus.bit_length() < 2048:
         raise ValueError("RSA modulus too small")
     if exponent < 3 or exponent % 2 == 0:
         raise ValueError("invalid RSA exponent")
@@ -239,9 +289,13 @@ def parse_pkcs8(der):
         raise ValueError("invalid DER")
     reader = _Reader(der)
     root = _sequence(reader)
+    if reader.remaining():
+        raise ValueError("trailing DER data")
+
     version = _integer(root)
-    if version not in (0, 1, 2):
+    if version not in (0, 1):
         raise ValueError("unsupported version")
+
     algorithm = _sequence(root)
     oid = _oid(algorithm)
     if oid not in (_RSA_OID, _EC_OID):
@@ -252,9 +306,11 @@ def parse_pkcs8(der):
     params = _parameters(algorithm, oid)
     if params is not None:
         curve, width, bits = _CURVES[params]
+
     tag, key = root.tlv()
     if tag != 0x04 or not key:
         raise ValueError("invalid private key")
+
     attributes = []
     if root.remaining():
         tag, body = root.tlv()
@@ -265,18 +321,20 @@ def parse_pkcs8(der):
         attributes = _attributes(body)
     if root.remaining():
         raise ValueError("trailing DER data")
+
     if oid == _RSA_OID:
         bits = _check_rsa(key)
         name = "RSA"
     else:
         _check_ec(key, params, width)
         name = "EC"
+
     return {
         "version": version,
         "algorithm": name,
         "oid": oid,
         "curve": curve,
-        "key_size": bits // 8,
+        "key_size": bits,
         "key": bytes(key),
         "attributes": attributes,
     }
